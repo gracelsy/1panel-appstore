@@ -1,186 +1,127 @@
 
 #!/bin/bash
 # ============================================================
-# 1Panel 本地应用商店同步脚本
+# 1Panel 本地应用商店同步执行脚本
+# ------------------------------------------------------------
+# 功能：
+#   1. 检查运行环境
+#   2. 克隆指定分支的应用商店仓库
+#   3. 检查应用目录
+#   4. 根据前缀修改仓库应用目录及 data.yml 标识
+#   5. 删除本地指定前缀的旧应用
+#   6. 同步仓库应用
+#   7. 同步 1Panel 本地应用列表
+#
+# 配置变量由入口脚本 sync.sh 提供。
+# 不依赖其他脚本。
 # ============================================================
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-# ==================== 基础配置 ====================
+# ==================== 环境检查 ====================
 
-PANEL_ROOT="${PANEL_ROOT:-/opt/1panel}"
-GIT_REPO="${GIT_REPO:-https://github.com/willow-god/appstore}"
-GIT_BRANCH="${GIT_BRANCH:-main}"
-CLEANUP_MODE="${CLEANUP_MODE:-Y}"
+REQUIRED_VARS=(
+    PANEL_ROOT
+    GIT_REPO
+    GIT_BRANCH
+    APP_PREFIX
+    ONEPANEL_URL
+    ONEPANEL_APIKEY
+)
+
+for var in "${REQUIRED_VARS[@]}"; do
+    if [[ -z "${!var:-}" ]]; then
+        echo "❌ 缺少必要环境变量：${var}"
+        exit 3
+    fi
+done
+
+# 检查前缀格式
+
+if [[ "$APP_PREFIX" != *"*" ]]; then
+    echo "❌ APP_PREFIX 必须以 * 结尾，例如 okxlin-*"
+    exit 3
+fi
+
+PREFIX="${APP_PREFIX%\*}"
+
+if [[ -z "$PREFIX" || "$PREFIX" == *"*"* ]]; then
+    echo "❌ APP_PREFIX 格式不正确"
+    exit 3
+fi
+
+# 检查必要命令
+
+for cmd in git curl awk grep find python3; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "❌ 未安装必要命令：${cmd}"
+        exit 4
+    fi
+done
+
+if ! command -v md5sum >/dev/null 2>&1 && ! command -v md5 >/dev/null 2>&1; then
+    echo "❌ 未找到 md5sum 或 md5 命令"
+    exit 4
+fi
+
+echo "✅ 环境检查通过"
+
+# ==================== 路径配置 ====================
 
 LOCAL_APPS_DIR="${PANEL_ROOT}/resource/apps/local"
 TMP_DIR="${LOCAL_APPS_DIR}/appstore-${GIT_BRANCH}"
-DB_FILE="${PANEL_ROOT}/db/agent.db"
+TMP_NAME="${TMP_DIR##*/}"
 
-ONEPANEL_URL="${ONEPANEL_URL:-}"
-ONEPANEL_APIKEY="${ONEPANEL_APIKEY:-}"
-ONEPANEL_NODE="${ONEPANEL_NODE:-}"
-
-# ==================== 输出函数 ====================
-
-log() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
-}
-
-error() {
-    log "❌ $*"
-}
-
-success() {
-    log "✅ $*"
-}
-
-# ==================== 退出清理 ====================
+# ==================== 清理机制 ====================
 
 cleanup() {
-    if [[ -d "$TMP_DIR" ]]; then
+    if [[ -n "${TMP_DIR:-}" && "$TMP_DIR" == "$LOCAL_APPS_DIR"/appstore-* ]]; then
         rm -rf -- "$TMP_DIR"
     fi
 }
 
 trap cleanup EXIT
 
-# ==================== 环境检查 ====================
+# ==================== 地址规范化 ====================
 
-log "正在检查运行环境..."
+ONEPANEL_URL="${ONEPANEL_URL%/}"
 
-if [[ $EUID -ne 0 ]]; then
-    error "请使用 root 用户执行"
-    exit 1
+if [[ "$ONEPANEL_URL" != http://* && "$ONEPANEL_URL" != https://* ]]; then
+    ONEPANEL_URL="http://${ONEPANEL_URL}"
 fi
 
-for cmd in git curl md5sum; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-        error "缺少必要命令：$cmd"
-        exit 1
+# ==================== MD5 兼容处理 ====================
+
+md5_hex() {
+    if command -v md5sum >/dev/null 2>&1; then
+        md5sum | awk '{print $1}'
+    elif command -v md5 >/dev/null 2>&1; then
+        md5 -q
+    else
+        echo "❌ 未找到 md5sum 或 md5 命令" >&2
+        return 1
     fi
-done
+}
 
-# ==================== SQLite3 检查 ====================
+# ==================== 开始同步 ====================
 
-log "正在检查 SQLite3..."
+echo "=========================================="
+echo "       1Panel 本地应用商店同步"
+echo "=========================================="
 
-if ! command -v sqlite3 >/dev/null 2>&1; then
-    error "未安装 SQLite3"
-    log "请先安装 SQLite3 后重新执行"
-    exit 1
-fi
+echo "📦 仓库地址：${GIT_REPO}"
+echo "🌿 仓库分支：${GIT_BRANCH}"
+echo "🏷️ 应用前缀：${APP_PREFIX}"
 
-success "SQLite3 已安装"
+# 1. 创建本地应用目录
 
-# ==================== 数据库检查 ====================
+mkdir -p "$LOCAL_APPS_DIR"
 
-log "正在检查 1Panel 数据库..."
+# 2. 克隆仓库
 
-if [[ ! -f "$DB_FILE" ]]; then
-    error "1Panel 数据库不存在：$DB_FILE"
-    exit 1
-fi
-
-if ! DB_CHECK="$(sqlite3 -readonly "$DB_FILE" "PRAGMA quick_check;" 2>/dev/null)" \
-    || [[ "$DB_CHECK" != "ok" ]]; then
-    error "1Panel 数据库不可用"
-    exit 1
-fi
-
-success "1Panel 数据库可正常使用"
-
-# ==================== 数据库结构检查 ====================
-
-log "正在检查数据库结构..."
-
-REQUIRED_TABLES=("apps" "app_installs" "app_details")
-
-for table in "${REQUIRED_TABLES[@]}"; do
-    TABLE_EXISTS="$(sqlite3 -readonly "$DB_FILE" \
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='$table';")"
-
-    if [[ "$TABLE_EXISTS" != "1" ]]; then
-        error "数据库缺少必要的数据表：$table"
-        exit 1
-    fi
-done
-
-# 检查必要字段
-REQUIRED_COLUMNS=(
-    "apps:id"
-    "apps:key"
-    "apps:resource"
-    "app_installs:app_id"
-    "app_installs:app_detail_id"
-    "app_details:id"
-    "app_details:app_id"
-    "app_details:version"
-)
-
-for item in "${REQUIRED_COLUMNS[@]}"; do
-    TABLE="${item%%:*}"
-    COLUMN="${item#*:}"
-
-    COLUMN_EXISTS="$(sqlite3 -readonly "$DB_FILE" \
-        "SELECT COUNT(*) FROM pragma_table_info('$TABLE') WHERE name='$COLUMN';")"
-
-    if [[ "$COLUMN_EXISTS" != "1" ]]; then
-        error "数据库字段不存在：${TABLE}.${COLUMN}"
-        exit 1
-    fi
-done
-
-success "数据库结构检查通过"
-
-# ==================== 查询已安装应用 ====================
-
-log "正在查询已安装应用..."
-
-INSTALLED_APPS="$(sqlite3 -readonly -separator '|' "$DB_FILE" "
-SELECT
-    a.key,
-    GROUP_CONCAT(DISTINCT ad.version)
-FROM apps a
-INNER JOIN app_installs ai
-    ON ai.app_id = a.id
-LEFT JOIN app_details ad
-    ON ad.id = ai.app_detail_id
-    AND ad.app_id = a.id
-WHERE a.resource = 'local'
-GROUP BY a.id, a.key;
-")"
-
-declare -A INSTALLED_MAP=()
-
-if [[ -n "$INSTALLED_APPS" ]]; then
-    while IFS='|' read -r APP_KEY APP_VERSION; do
-        [[ -z "$APP_KEY" ]] && continue
-
-        INSTALLED_MAP["$APP_KEY"]="$APP_VERSION"
-
-        log "已安装：${APP_KEY}（版本：${APP_VERSION:-未知}）"
-    done <<< "$INSTALLED_APPS"
-fi
-
-success "已安装应用查询完成，共 ${#INSTALLED_MAP[@]} 个"
-
-# ==================== 参数检查 ====================
-
-if [[ "$CLEANUP_MODE" != "Y" && "$CLEANUP_MODE" != "N" ]]; then
-    error "CLEANUP_MODE 只能设置为 Y 或 N"
-    exit 1
-fi
-
-if [[ -z "$ONEPANEL_URL" || -z "$ONEPANEL_APIKEY" ]]; then
-    error "请配置 ONEPANEL_URL 和 ONEPANEL_APIKEY"
-    exit 1
-fi
-
-# ==================== 克隆应用仓库 ====================
-
-log "正在获取应用仓库..."
+echo
+echo "📥 正在克隆应用商店仓库..."
 
 rm -rf -- "$TMP_DIR"
 
@@ -189,124 +130,263 @@ if ! git clone \
     --single-branch \
     "$GIT_REPO" \
     "$TMP_DIR"; then
-    error "应用仓库克隆失败"
+
+    echo "❌ 应用商店仓库克隆失败"
     exit 1
 fi
 
-success "应用仓库获取成功"
+echo "✅ 仓库克隆成功"
 
-# ==================== 检查应用目录 ====================
+# 3. 检查应用目录
+
+echo
+echo "🔍 正在检查仓库应用目录..."
 
 SOURCE_APPS_DIR="${TMP_DIR}/apps"
 
 if [[ ! -d "$SOURCE_APPS_DIR" ]]; then
-    error "仓库中不存在 apps 目录"
+    echo "❌ 仓库中不存在 apps 应用目录"
     exit 1
 fi
 
-if ! find "$SOURCE_APPS_DIR" \
-    -mindepth 1 -maxdepth 1 -type d -print -quit | grep -q .; then
-    error "仓库 apps 目录为空"
+APP_PATHS=()
+
+for app_path in "$SOURCE_APPS_DIR/"*; do
+    [[ -d "$app_path" ]] || continue
+    APP_PATHS+=("$app_path")
+done
+
+APP_COUNT="${#APP_PATHS[@]}"
+
+if (( APP_COUNT == 0 )); then
+    echo "❌ 未发现可同步的应用，取消执行"
     exit 1
 fi
 
-mkdir -p "$LOCAL_APPS_DIR"
+echo "✅ 仓库检查通过，共发现 ${APP_COUNT} 个应用"
 
-# ==================== 清理旧应用 ====================
+# 4. 修改仓库应用目录及标识前缀
 
-log "正在检查本地应用..."
+if [[ "$APP_PREFIX" != "gracelsy-*" ]]; then
 
-while IFS= read -r -d '' APP_DIR; do
-    APP_NAME="$(basename "$APP_DIR")"
+    echo
+    echo "🔧 正在修改仓库应用目录及标识前缀..."
 
-    # 保留已安装应用
-    if [[ -n "${INSTALLED_MAP[$APP_NAME]+exists}" ]]; then
-        log "保留已安装应用：${APP_NAME}（版本：${INSTALLED_MAP[$APP_NAME]:-未知}）"
+    # 检查目标目录，避免重命名冲突
+
+    for app_path in "${APP_PATHS[@]}"; do
+
+        app_name="${app_path##*/}"
+
+        [[ "$app_name" == "$PREFIX"* ]] && continue
+
+        new_app_path="${SOURCE_APPS_DIR}/${PREFIX}${app_name}"
+
+        if [[ -e "$new_app_path" ]]; then
+            echo "❌ 目标应用目录已存在：${new_app_path}"
+            exit 1
+        fi
+
+    done
+
+    # 批量修改应用目录及 data.yml
+
+    for app_path in "${APP_PATHS[@]}"; do
+
+        app_name="${app_path##*/}"
+
+        # 已有前缀则跳过
+
+        [[ "$app_name" == "$PREFIX"* ]] && continue
+
+        data_file="${app_path}/data.yml"
+
+        # 修改 additionalProperties 区块中的 key
+
+        if [[ -f "$data_file" ]]; then
+
+            python3 - "$data_file" "$PREFIX" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+file = Path(sys.argv[1])
+prefix = sys.argv[2]
+
+lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+
+in_section = False
+section_indent = 0
+
+for i, line in enumerate(lines):
+
+    if not in_section:
+        match = re.match(
+            r"^([ \t]*)additionalProperties:\s*(?:#.*)?(?:\r?\n)?$",
+            line
+        )
+
+        if match:
+            in_section = True
+            section_indent = len(match.group(1).expandtabs(8))
+
         continue
-    fi
 
-    case "$CLEANUP_MODE" in
-        Y)
-            # Y：清理 gracelsy-* 应用
-            if [[ "$APP_NAME" == gracelsy-* ]]; then
-                rm -rf -- "$APP_DIR"
-                log "已删除旧应用：${APP_NAME}"
-            fi
-            ;;
+    if line.strip():
+        indent = len(line) - len(line.lstrip(" \t"))
+        indent = len(line[:indent].expandtabs(8))
 
-        N)
-            # N：清理非 gracelsy-* 应用
-            if [[ "$APP_NAME" != gracelsy-* ]]; then
-                rm -rf -- "$APP_DIR"
-                log "已删除旧应用：${APP_NAME}"
-            fi
-            ;;
-    esac
+        if indent <= section_indent:
+            in_section = False
+            continue
 
-done < <(
-    find "$LOCAL_APPS_DIR" \
-        -mindepth 1 \
-        -maxdepth 1 \
-        -type d \
-        ! -path "$TMP_DIR" \
-        -print0
-)
+    match = re.match(
+        r"""^([ \t]+key:\s*)(['"]?)([^'"#\s]+)(['"]?)(\s*(?:#.*)?\r?\n?)$""",
+        line
+    )
 
-# ==================== 同步新应用 ====================
+    if match:
+        value = match.group(3)
 
-log "正在同步应用文件..."
+        if not value.startswith(prefix):
+            lines[i] = (
+                f"{match.group(1)}{match.group(2)}"
+                f"{prefix}{value}{match.group(4)}{match.group(5)}"
+            )
 
-while IFS= read -r -d '' APP_DIR; do
-    APP_NAME="$(basename "$APP_DIR")"
+        break
 
-    # 已安装应用不覆盖
-    if [[ -n "${INSTALLED_MAP[$APP_NAME]+exists}" ]]; then
-        log "跳过已安装应用：${APP_NAME}"
-        continue
-    fi
+file.write_text("".join(lines), encoding="utf-8")
+PY
 
-    cp -a "$APP_DIR" "$LOCAL_APPS_DIR/"
-    success "同步应用：${APP_NAME}"
+        fi
 
-done < <(
-    find "$SOURCE_APPS_DIR" \
-        -mindepth 1 \
-        -maxdepth 1 \
-        -type d \
-        -print0
-)
+        # 修改应用目录名称
 
-# ==================== 刷新 1Panel 应用列表 ====================
+        mv -- "$app_path" "${SOURCE_APPS_DIR}/${PREFIX}${app_name}"
 
-log "正在刷新 1Panel 本地应用列表..."
+    done
+
+else
+
+    echo
+    echo "ℹ️ 当前前缀为 gracelsy-*，跳过应用目录及标识修改"
+
+fi
+
+# 重新收集修改后的应用目录
+
+APP_PATHS=()
+
+for app_path in "$SOURCE_APPS_DIR/"*; do
+    [[ -d "$app_path" ]] || continue
+    APP_PATHS+=("$app_path")
+done
+
+APP_COUNT="${#APP_PATHS[@]}"
+
+# 5. 删除本地指定前缀的旧应用
+
+echo
+echo "🗑️ 正在清理本地旧应用..."
+
+find "$LOCAL_APPS_DIR" \
+    -mindepth 1 \
+    -maxdepth 1 \
+    -type d \
+    -name "$APP_PREFIX" \
+    ! -name "$TMP_NAME" \
+    -exec rm -rf -- {} +
+
+echo "✅ 本地旧应用清理完成"
+
+# 6. 同步仓库应用
+
+echo
+echo "🔁 正在同步应用..."
+
+for app_path in "${APP_PATHS[@]}"; do
+
+    app_name="${app_path##*/}"
+    local_app_path="${LOCAL_APPS_DIR}/${app_name}"
+
+    echo "🔁 正在同步应用：${app_name}"
+
+    cp -a -- "$app_path" "$local_app_path"
+
+done
+
+echo "✅ 应用同步完成，共更新 ${APP_COUNT} 个应用"
+
+# 7. 清理临时目录
+
+cleanup
+
+echo "🧹 临时目录清理完成"
+
+# ==================== 同步 1Panel 应用列表 ====================
+
+echo
+echo "🔄 正在同步 1Panel 本地应用列表..."
+
+# 生成任务 ID
+
+TASK_ID="$(
+    cat /proc/sys/kernel/random/uuid 2>/dev/null ||
+    uuidgen 2>/dev/null ||
+    printf 'task-%s-%s' "$(date +%s)" "$RANDOM"
+)"
 
 TIMESTAMP="$(date +%s)"
-TOKEN="$(echo -n "1panel${ONEPANEL_APIKEY}${TIMESTAMP}" | md5sum | awk '{print $1}')"
 
-API_URL="${ONEPANEL_URL%/}/api/v2/apps/sync/local"
+# 生成 API Token
 
-CURL_ARGS=(
-    -fsS
-    -X POST
-    "$API_URL"
-    -H "1Panel-Token: ${TOKEN}"
-    -H "1Panel-Timestamp: ${TIMESTAMP}"
-    -H "Content-Type: application/json"
-)
+TOKEN="$(
+    printf '%s' "1panel${ONEPANEL_APIKEY}${TIMESTAMP}" | md5_hex
+)"
 
-if [[ -n "$ONEPANEL_NODE" ]]; then
-    CURL_ARGS+=(-H "CurrentNode: ${ONEPANEL_NODE}")
+# 节点请求头
+
+NODE_HEADER=()
+
+if [[ -n "${ONEPANEL_NODE:-}" ]]; then
+    NODE_HEADER=(-H "CurrentNode: ${ONEPANEL_NODE}")
 fi
 
-if ! API_RESPONSE="$(curl "${CURL_ARGS[@]}" -d '{}')"; then
-    error "刷新 1Panel 应用列表失败"
+# 调用 1Panel API
+
+RESPONSE="$(
+    curl -ksS \
+        --connect-timeout 10 \
+        --max-time 60 \
+        -X POST \
+        "${ONEPANEL_URL}/api/v2/apps/sync/local" \
+        -H "Content-Type: application/json" \
+        -H "1Panel-Timestamp: ${TIMESTAMP}" \
+        -H "1Panel-Token: ${TOKEN}" \
+        "${NODE_HEADER[@]}" \
+        -d "{\"taskID\":\"${TASK_ID}\"}"
+)" || {
+    echo "❌ 1Panel API 请求失败，请检查面板地址及网络连接"
+    exit 1
+}
+
+# 检查 API 返回结果
+
+if ! grep -Eq '"code"[[:space:]]*:[[:space:]]*200([,}])' <<< "$RESPONSE"; then
+    echo "❌ 1Panel 应用列表刷新失败"
+    echo "返回信息：$RESPONSE"
     exit 1
 fi
-
-success "1Panel 应用列表刷新请求已发送"
-
-echo "$API_RESPONSE"
 
 # ==================== 执行完成 ====================
 
-success "本地应用商店同步完成"
+echo "=========================================="
+echo "             同步执行完成"
+echo "=========================================="
+echo "✅ 应用同步数量：${APP_COUNT}"
+echo "✅ 使用仓库分支：${GIT_BRANCH}"
+echo "✅ 应用前缀：${APP_PREFIX}"
+echo "✅ 1Panel 应用列表刷新成功"
+echo "📋 任务 ID：${TASK_ID}"
+echo "=========================================="
