@@ -7,9 +7,9 @@
 #   1. 检查运行环境
 #   2. 克隆指定分支的应用商店仓库
 #   3. 检查应用目录
-#   4. 删除本地指定前缀的应用
-#   5. 同步仓库应用
-#   6. 根据前缀变量修改应用目录及 data.yml 标识
+#   4. 根据前缀修改仓库应用目录及 data.yml 标识
+#   5. 删除本地指定前缀的旧应用
+#   6. 同步仓库应用
 #   7. 同步 1Panel 本地应用列表
 #
 # 配置变量由入口脚本 sync.sh 提供。
@@ -37,7 +37,7 @@ for var in "${REQUIRED_VARS[@]}"; do
     fi
 done
 
-# 前缀格式检查
+# 检查前缀格式
 
 if [[ "$APP_PREFIX" != *"*" ]]; then
     echo "❌ APP_PREFIX 必须以 * 结尾，例如 okxlin-*"
@@ -135,16 +135,23 @@ if ! git clone \
     exit 1
 fi
 
+echo "✅ 仓库克隆成功"
+
 # 3. 检查应用目录
 
-if [[ ! -d "$TMP_DIR/apps" ]]; then
+echo
+echo "🔍 正在检查仓库应用目录..."
+
+SOURCE_APPS_DIR="${TMP_DIR}/apps"
+
+if [[ ! -d "$SOURCE_APPS_DIR" ]]; then
     echo "❌ 仓库中不存在 apps 应用目录"
     exit 1
 fi
 
 APP_PATHS=()
 
-for app_path in "$TMP_DIR/apps/"*; do
+for app_path in "$SOURCE_APPS_DIR/"*; do
     [[ -d "$app_path" ]] || continue
     APP_PATHS+=("$app_path")
 done
@@ -158,47 +165,14 @@ fi
 
 echo "✅ 仓库检查通过，共发现 ${APP_COUNT} 个应用"
 
-# 4. 删除指定前缀的旧应用
-
-echo
-echo "🗑️ 正在清理旧应用..."
-
-find "$LOCAL_APPS_DIR" \
-    -mindepth 1 \
-    -maxdepth 1 \
-    -type d \
-    -name "$APP_PREFIX" \
-    ! -name "$TMP_NAME" \
-    -exec rm -rf -- {} +
-
-echo "✅ 已清理 ${APP_PREFIX} 对应的旧应用"
-
-# 5. 同步应用
-
-echo
-echo "🔁 正在同步应用..."
-
-for app_path in "${APP_PATHS[@]}"; do
-
-    app_name="${app_path##*/}"
-    local_app_path="${LOCAL_APPS_DIR}/${app_name}"
-
-    echo "🔁 正在同步应用：${app_name}"
-
-    cp -a -- "$app_path" "$local_app_path"
-
-done
-
-echo "✅ 应用同步完成，共更新 ${APP_COUNT} 个应用"
-
-# 6. 批量修改应用目录及标识前缀
+# 4. 修改仓库应用目录及标识前缀
 
 if [[ "$APP_PREFIX" != "gracelsy-*" ]]; then
 
     echo
-    echo "🔧 正在批量修改应用目录及标识前缀..."
+    echo "🔧 正在修改仓库应用目录及标识前缀..."
 
-    # 先检查目标目录，避免重命名时发生目录冲突
+    # 先检查目标目录，避免重命名冲突
 
     for app_path in "${APP_PATHS[@]}"; do
 
@@ -206,8 +180,7 @@ if [[ "$APP_PREFIX" != "gracelsy-*" ]]; then
 
         [[ "$app_name" == "$PREFIX"* ]] && continue
 
-        local_app_path="${LOCAL_APPS_DIR}/${app_name}"
-        new_app_path="${LOCAL_APPS_DIR}/${PREFIX}${app_name}"
+        new_app_path="${SOURCE_APPS_DIR}/${PREFIX}${app_name}"
 
         if [[ -e "$new_app_path" ]]; then
             echo "❌ 目标应用目录已存在：${new_app_path}"
@@ -216,24 +189,20 @@ if [[ "$APP_PREFIX" != "gracelsy-*" ]]; then
 
     done
 
-    # 执行批量修改
+    # 修改应用配置及目录名称
 
     for app_path in "${APP_PATHS[@]}"; do
 
         app_name="${app_path##*/}"
-
-        # 已有前缀则跳过
 
         if [[ "$app_name" == "$PREFIX"* ]]; then
             echo "⏭️ 已有前缀，跳过：${app_name}"
             continue
         fi
 
-        local_app_path="${LOCAL_APPS_DIR}/${app_name}"
-        new_app_path="${LOCAL_APPS_DIR}/${PREFIX}${app_name}"
-        data_file="${local_app_path}/data.yml"
+        data_file="${app_path}/data.yml"
 
-        # 修改 data.yml 中 additionalProperties 区块的 key
+        # 修改 additionalProperties 区块中的 key
 
         if [[ -f "$data_file" ]]; then
 
@@ -292,31 +261,75 @@ for i, line in enumerate(lines):
 
 if modified:
     file.write_text("".join(lines), encoding="utf-8")
-    print(f"✅ 已修改应用标识：{file.parent.name}")
+    print(f"✅ 已修改 key：{file.parent.name}")
 else:
-    print(f"ℹ️ 未找到需要修改的 key：{file.parent.name}")
+    print(f"ℹ️ 无需修改 key：{file.parent.name}")
 PY
 
         else
             echo "⚠️ 未找到 data.yml：${app_name}"
         fi
 
-        # 修改应用目录名称
+        # 修改仓库中的应用目录名称
 
-        mv -- "$local_app_path" "$new_app_path"
+        mv -- "$app_path" "${SOURCE_APPS_DIR}/${PREFIX}${app_name}"
 
         echo "✅ ${app_name} → ${PREFIX}${app_name}"
 
     done
 
-    echo "✅ 应用目录及标识前缀修改完成"
+    echo "✅ 仓库应用前缀修改完成"
 
 else
 
     echo
-    echo "ℹ️ 当前前缀为 gracelsy-*，跳过批量修改"
+    echo "ℹ️ 当前前缀为 gracelsy-*，跳过应用目录及标识修改"
 
 fi
+
+# 重新收集修改后的应用目录
+
+APP_PATHS=()
+
+for app_path in "$SOURCE_APPS_DIR/"*; do
+    [[ -d "$app_path" ]] || continue
+    APP_PATHS+=("$app_path")
+done
+
+APP_COUNT="${#APP_PATHS[@]}"
+
+# 5. 删除本地指定前缀的旧应用
+
+echo
+echo "🗑️ 正在清理本地旧应用..."
+
+find "$LOCAL_APPS_DIR" \
+    -mindepth 1 \
+    -maxdepth 1 \
+    -type d \
+    -name "$APP_PREFIX" \
+    ! -name "$TMP_NAME" \
+    -exec rm -rf -- {} +
+
+echo "✅ 本地旧应用清理完成"
+
+# 6. 同步仓库应用
+
+echo
+echo "🔁 正在同步应用..."
+
+for app_path in "${APP_PATHS[@]}"; do
+
+    app_name="${app_path##*/}"
+    local_app_path="${LOCAL_APPS_DIR}/${app_name}"
+
+    echo "🔁 正在同步应用：${app_name}"
+
+    cp -a -- "$app_path" "$local_app_path"
+
+done
+
+echo "✅ 应用同步完成，共更新 ${APP_COUNT} 个应用"
 
 # 7. 清理临时目录
 
