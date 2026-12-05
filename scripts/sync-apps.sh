@@ -172,7 +172,7 @@ if [[ "$APP_PREFIX" != "gracelsy-*" ]]; then
     echo
     echo "🔧 正在修改仓库应用目录及标识前缀..."
 
-    # 先检查目标目录，避免重命名冲突
+    # 检查目标目录，避免重命名冲突
 
     for app_path in "${APP_PATHS[@]}"; do
 
@@ -189,16 +189,15 @@ if [[ "$APP_PREFIX" != "gracelsy-*" ]]; then
 
     done
 
-    # 修改应用配置及目录名称
+    # 批量修改应用目录及 data.yml
 
     for app_path in "${APP_PATHS[@]}"; do
 
         app_name="${app_path##*/}"
 
-        if [[ "$app_name" == "$PREFIX"* ]]; then
-            echo "⏭️ 已有前缀，跳过：${app_name}"
-            continue
-        fi
+        # 已有前缀则跳过
+
+        [[ "$app_name" == "$PREFIX"* ]] && continue
 
         data_file="${app_path}/data.yml"
 
@@ -218,7 +217,6 @@ lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
 
 in_section = False
 section_indent = 0
-modified = False
 
 for i, line in enumerate(lines):
 
@@ -255,30 +253,19 @@ for i, line in enumerate(lines):
                 f"{match.group(1)}{match.group(2)}"
                 f"{prefix}{value}{match.group(4)}{match.group(5)}"
             )
-            modified = True
 
         break
 
-if modified:
-    file.write_text("".join(lines), encoding="utf-8")
-    print(f"✅ 已修改 key：{file.parent.name}")
-else:
-    print(f"ℹ️ 无需修改 key：{file.parent.name}")
+file.write_text("".join(lines), encoding="utf-8")
 PY
 
-        else
-            echo "⚠️ 未找到 data.yml：${app_name}"
         fi
 
-        # 修改仓库中的应用目录名称
+        # 修改应用目录名称
 
         mv -- "$app_path" "${SOURCE_APPS_DIR}/${PREFIX}${app_name}"
 
-        echo "✅ ${app_name} → ${PREFIX}${app_name}"
-
     done
-
-    echo "✅ 仓库应用前缀修改完成"
 
 else
 
