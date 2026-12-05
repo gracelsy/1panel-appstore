@@ -7,7 +7,7 @@
 #   1. 检查运行环境
 #   2. 克隆指定分支的应用商店仓库
 #   3. 检查应用目录
-#   4. 清理旧应用
+#   4. 根据清理模式清理旧应用
 #   5. 同步新应用
 #   6. 同步 1Panel 本地应用列表
 #
@@ -24,7 +24,7 @@ REQUIRED_VARS=(
     PANEL_ROOT
     GIT_REPO
     GIT_BRANCH
-    MATCH_PATTERN
+    CLEANUP_MODE
     ONEPANEL_URL
     ONEPANEL_APIKEY
 )
@@ -35,6 +35,15 @@ for var in "${REQUIRED_VARS[@]}"; do
         exit 3
     fi
 done
+
+# 检查清理模式
+
+CLEANUP_MODE="${CLEANUP_MODE^^}"
+
+if [[ "$CLEANUP_MODE" != "Y" && "$CLEANUP_MODE" != "N" ]]; then
+    echo "❌ CLEANUP_MODE 只能设置为 Y 或 N"
+    exit 3
+fi
 
 for cmd in git curl awk grep find; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -48,7 +57,8 @@ echo "✅ 环境检查通过"
 # ==================== 路径配置 ====================
 
 LOCAL_APPS_DIR="${PANEL_ROOT}/resource/apps/local"
-TMP_DIR="${LOCAL_APPS_DIR}/appstore-main"
+TMP_DIR="${LOCAL_APPS_DIR}/appstore-${GIT_BRANCH}"
+TMP_NAME="${TMP_DIR##*/}"
 
 # ==================== 清理机制 ====================
 
@@ -98,7 +108,12 @@ echo "🌿 仓库分支：${GIT_BRANCH}"
 
 rm -rf -- "$TMP_DIR"
 
-if ! git clone --branch "$GIT_BRANCH" --single-branch "$GIT_REPO" "$TMP_DIR"; then
+if ! git clone \
+    --branch "$GIT_BRANCH" \
+    --single-branch \
+    "$GIT_REPO" \
+    "$TMP_DIR"; then
+
     echo "❌ 应用商店仓库克隆失败"
     exit 1
 fi
@@ -131,12 +146,32 @@ echo "✅ 仓库检查通过，共发现 ${APP_COUNT} 个应用"
 echo
 echo "🗑️ 正在清理旧应用..."
 
-find "$LOCAL_APPS_DIR" \
-    -mindepth 1 \
-    -maxdepth 1 \
-    -type d \
-    -name "$MATCH_PATTERN" \
-    -exec rm -rf -- {} +
+case "$CLEANUP_MODE" in
+
+    Y)
+        echo "🔍 清理 gracelsy-* 应用"
+
+        find "$LOCAL_APPS_DIR" \
+            -mindepth 1 \
+            -maxdepth 1 \
+            -type d \
+            -name "gracelsy-*" \
+            -exec rm -rf -- {} +
+        ;;
+
+    N)
+        echo "🔍 清理非 gracelsy-* 应用"
+
+        find "$LOCAL_APPS_DIR" \
+            -mindepth 1 \
+            -maxdepth 1 \
+            -type d \
+            ! -name "gracelsy-*" \
+            ! -name "$TMP_NAME" \
+            -exec rm -rf -- {} +
+        ;;
+
+esac
 
 echo "✅ 旧应用清理完成"
 
@@ -226,6 +261,7 @@ echo "             同步执行完成"
 echo "=========================================="
 echo "✅ 应用同步数量：${APP_COUNT}"
 echo "✅ 使用仓库分支：${GIT_BRANCH}"
+echo "✅ 清理模式：${CLEANUP_MODE}"
 echo "✅ 1Panel 应用列表刷新成功"
 echo "📋 任务 ID：${TASK_ID}"
 echo "=========================================="
