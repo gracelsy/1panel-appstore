@@ -7,9 +7,10 @@
 #   1. 检查运行环境
 #   2. 克隆指定分支的应用商店仓库
 #   3. 检查应用目录
-#   4. 根据清理模式清理旧应用
-#   5. 同步新应用
-#   6. 同步 1Panel 本地应用列表
+#   4. 删除本地指定前缀的应用
+#   5. 同步仓库应用
+#   6. 根据前缀变量修改应用目录及 data.yml 标识
+#   7. 同步 1Panel 本地应用列表
 #
 # 配置变量由入口脚本 sync.sh 提供。
 # 不依赖其他脚本。
@@ -24,7 +25,7 @@ REQUIRED_VARS=(
     PANEL_ROOT
     GIT_REPO
     GIT_BRANCH
-    CLEANUP_MODE
+    APP_PREFIX
     ONEPANEL_URL
     ONEPANEL_APIKEY
 )
@@ -36,21 +37,33 @@ for var in "${REQUIRED_VARS[@]}"; do
     fi
 done
 
-# 检查清理模式
+# 前缀格式检查
 
-CLEANUP_MODE="${CLEANUP_MODE^^}"
-
-if [[ "$CLEANUP_MODE" != "Y" && "$CLEANUP_MODE" != "N" ]]; then
-    echo "❌ CLEANUP_MODE 只能设置为 Y 或 N"
+if [[ "$APP_PREFIX" != *"*" ]]; then
+    echo "❌ APP_PREFIX 必须以 * 结尾，例如 okxlin-*"
     exit 3
 fi
 
-for cmd in git curl awk grep find; do
+PREFIX="${APP_PREFIX%\*}"
+
+if [[ -z "$PREFIX" || "$PREFIX" == *"*"* ]]; then
+    echo "❌ APP_PREFIX 格式不正确"
+    exit 3
+fi
+
+# 检查必要命令
+
+for cmd in git curl awk grep find python3; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "❌ 未安装必要命令：${cmd}"
         exit 4
     fi
 done
+
+if ! command -v md5sum >/dev/null 2>&1 && ! command -v md5 >/dev/null 2>&1; then
+    echo "❌ 未找到 md5sum 或 md5 命令"
+    exit 4
+fi
 
 echo "✅ 环境检查通过"
 
@@ -63,7 +76,9 @@ TMP_NAME="${TMP_DIR##*/}"
 # ==================== 清理机制 ====================
 
 cleanup() {
-    rm -rf -- "$TMP_DIR"
+    if [[ -n "${TMP_DIR:-}" && "$TMP_DIR" == "$LOCAL_APPS_DIR"/appstore-* ]]; then
+        rm -rf -- "$TMP_DIR"
+    fi
 }
 
 trap cleanup EXIT
@@ -95,6 +110,10 @@ echo "=========================================="
 echo "       1Panel 本地应用商店同步"
 echo "=========================================="
 
+echo "📦 仓库地址：${GIT_REPO}"
+echo "🌿 仓库分支：${GIT_BRANCH}"
+echo "🏷️ 应用前缀：${APP_PREFIX}"
+
 # 1. 创建本地应用目录
 
 mkdir -p "$LOCAL_APPS_DIR"
@@ -103,8 +122,6 @@ mkdir -p "$LOCAL_APPS_DIR"
 
 echo
 echo "📥 正在克隆应用商店仓库..."
-echo "📦 仓库地址：${GIT_REPO}"
-echo "🌿 仓库分支：${GIT_BRANCH}"
 
 rm -rf -- "$TMP_DIR"
 
@@ -141,39 +158,20 @@ fi
 
 echo "✅ 仓库检查通过，共发现 ${APP_COUNT} 个应用"
 
-# 4. 清理旧应用
+# 4. 删除指定前缀的旧应用
 
 echo
 echo "🗑️ 正在清理旧应用..."
 
-case "$CLEANUP_MODE" in
+find "$LOCAL_APPS_DIR" \
+    -mindepth 1 \
+    -maxdepth 1 \
+    -type d \
+    -name "$APP_PREFIX" \
+    ! -name "$TMP_NAME" \
+    -exec rm -rf -- {} +
 
-    Y)
-        echo "🔍 清理 gracelsy-* 应用"
-
-        find "$LOCAL_APPS_DIR" \
-            -mindepth 1 \
-            -maxdepth 1 \
-            -type d \
-            -name "gracelsy-*" \
-            -exec rm -rf -- {} +
-        ;;
-
-    N)
-        echo "🔍 清理非 gracelsy-* 应用"
-
-        find "$LOCAL_APPS_DIR" \
-            -mindepth 1 \
-            -maxdepth 1 \
-            -type d \
-            ! -name "gracelsy-*" \
-            ! -name "$TMP_NAME" \
-            -exec rm -rf -- {} +
-        ;;
-
-esac
-
-echo "✅ 旧应用清理完成"
+echo "✅ 已清理 ${APP_PREFIX} 对应的旧应用"
 
 # 5. 同步应用
 
@@ -193,7 +191,134 @@ done
 
 echo "✅ 应用同步完成，共更新 ${APP_COUNT} 个应用"
 
-# 6. 清理临时目录
+# 6. 批量修改应用目录及标识前缀
+
+if [[ "$APP_PREFIX" != "gracelsy-*" ]]; then
+
+    echo
+    echo "🔧 正在批量修改应用目录及标识前缀..."
+
+    # 先检查目标目录，避免重命名时发生目录冲突
+
+    for app_path in "${APP_PATHS[@]}"; do
+
+        app_name="${app_path##*/}"
+
+        [[ "$app_name" == "$PREFIX"* ]] && continue
+
+        local_app_path="${LOCAL_APPS_DIR}/${app_name}"
+        new_app_path="${LOCAL_APPS_DIR}/${PREFIX}${app_name}"
+
+        if [[ -e "$new_app_path" ]]; then
+            echo "❌ 目标应用目录已存在：${new_app_path}"
+            exit 1
+        fi
+
+    done
+
+    # 执行批量修改
+
+    for app_path in "${APP_PATHS[@]}"; do
+
+        app_name="${app_path##*/}"
+
+        # 已有前缀则跳过
+
+        if [[ "$app_name" == "$PREFIX"* ]]; then
+            echo "⏭️ 已有前缀，跳过：${app_name}"
+            continue
+        fi
+
+        local_app_path="${LOCAL_APPS_DIR}/${app_name}"
+        new_app_path="${LOCAL_APPS_DIR}/${PREFIX}${app_name}"
+        data_file="${local_app_path}/data.yml"
+
+        # 修改 data.yml 中 additionalProperties 区块的 key
+
+        if [[ -f "$data_file" ]]; then
+
+            python3 - "$data_file" "$PREFIX" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+file = Path(sys.argv[1])
+prefix = sys.argv[2]
+
+lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+
+in_section = False
+section_indent = 0
+modified = False
+
+for i, line in enumerate(lines):
+
+    if not in_section:
+        match = re.match(
+            r"^([ \t]*)additionalProperties:\s*(?:#.*)?(?:\r?\n)?$",
+            line
+        )
+
+        if match:
+            in_section = True
+            section_indent = len(match.group(1).expandtabs(8))
+
+        continue
+
+    if line.strip():
+        indent = len(line) - len(line.lstrip(" \t"))
+        indent = len(line[:indent].expandtabs(8))
+
+        if indent <= section_indent:
+            in_section = False
+            continue
+
+    match = re.match(
+        r"""^([ \t]+key:\s*)(['"]?)([^'"#\s]+)(['"]?)(\s*(?:#.*)?\r?\n?)$""",
+        line
+    )
+
+    if match:
+        value = match.group(3)
+
+        if not value.startswith(prefix):
+            lines[i] = (
+                f"{match.group(1)}{match.group(2)}"
+                f"{prefix}{value}{match.group(4)}{match.group(5)}"
+            )
+            modified = True
+
+        break
+
+if modified:
+    file.write_text("".join(lines), encoding="utf-8")
+    print(f"✅ 已修改应用标识：{file.parent.name}")
+else:
+    print(f"ℹ️ 未找到需要修改的 key：{file.parent.name}")
+PY
+
+        else
+            echo "⚠️ 未找到 data.yml：${app_name}"
+        fi
+
+        # 修改应用目录名称
+
+        mv -- "$local_app_path" "$new_app_path"
+
+        echo "✅ ${app_name} → ${PREFIX}${app_name}"
+
+    done
+
+    echo "✅ 应用目录及标识前缀修改完成"
+
+else
+
+    echo
+    echo "ℹ️ 当前前缀为 gracelsy-*，跳过批量修改"
+
+fi
+
+# 7. 清理临时目录
 
 cleanup
 
@@ -261,7 +386,7 @@ echo "             同步执行完成"
 echo "=========================================="
 echo "✅ 应用同步数量：${APP_COUNT}"
 echo "✅ 使用仓库分支：${GIT_BRANCH}"
-echo "✅ 清理模式：${CLEANUP_MODE}"
+echo "✅ 应用前缀：${APP_PREFIX}"
 echo "✅ 1Panel 应用列表刷新成功"
 echo "📋 任务 ID：${TASK_ID}"
 echo "=========================================="
