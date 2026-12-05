@@ -7,28 +7,33 @@
 #   2. 克隆指定分支的应用商店仓库
 #   3. 检查应用目录
 #   4. 根据前缀修改仓库应用目录及 data.yml 标识
-#   5. 删除本地指定前缀的旧应用
-#   6. 完整同步仓库应用
-#   7. 同步 1Panel 本地应用列表
+#   5. 查询已安装的本地应用版本（用于保留）
+#   6. 删除本地指定前缀的未安装版本
+#   7. 同步仓库应用（保留已安装版本，不覆盖）
+#   8. 同步 1Panel 本地应用列表
 #
 # 删除规则说明（重要）：
-#   第 5 步会删除本地应用目录
+#   第 6 步会删除本地应用目录
 #     ${PANEL_ROOT}/resource/apps/local
-#   下所有“目录名以 PREFIX 开头”的普通目录。
+#   下所有“目录名以 PREFIX 开头”的应用中，
+#   “版本子目录名不在已安装版本集合里”的版本目录。
+#
 #   PREFIX 为 APP_PREFIX 去掉末尾 * 后的字符串，
-#   例如 APP_PREFIX=gracelsy-* 时 PREFIX=gracelsy-，
-#   即会删除所有 gracelsy- 开头的本地应用目录。
+#   例如 APP_PREFIX=gracelsy-* 时 PREFIX=gracelsy-。
+#
+#   已安装版本集合来自：
+#     ${PANEL_ROOT}/db/agent.db
+#   中 apps.resource='local' 且被 app_installs 引用的
+#   apps.key（去 local 前缀）与 app_details.version 组合。
 #
 #   这意味着：
-#   - 不仅会删除本脚本之前同步进来的应用，
-#     也会删除任何手动创建、但目录名恰好以 PREFIX
-#     开头的本地应用。
-#   - 符号链接不会被删除（第 5 步只处理普通目录）。
-#   - 名称不以 PREFIX 开头的本地应用不会被触碰。
-#
-#   如需保留某些同前缀的手动应用，请：
-#   - 调整 APP_PREFIX，使其不覆盖这些应用；或
-#   - 在运行脚本前将这些应用移出 local 目录。
+#   - 已安装版本目录会被保留，不会被删除或覆盖；
+#   - 未安装的旧版本目录会被删除；
+#   - 应用目录下若所有版本都被删除，空应用目录也会被删除；
+#   - 符号链接不会被删除；
+#   - 名称不以 PREFIX 开头的本地应用不会被触碰；
+#   - 若 agent.db 不存在或查询失败，退化为“不保留任何版本”，
+#     即删除所有 PREFIX 开头的版本目录（原逻辑）。
 #
 # 配置变量由入口脚本 sync.sh 提供。
 # 不依赖其他脚本。
@@ -84,6 +89,7 @@ echo "✅ 环境检查通过"
 # ==================== 路径配置 ====================
 
 LOCAL_APPS_DIR="${PANEL_ROOT}/resource/apps/local"
+AGENT_DB="${PANEL_ROOT}/db/agent.db"
 
 mkdir -p "$LOCAL_APPS_DIR"
 
@@ -306,81 +312,170 @@ done
 
 APP_COUNT="${#APP_PATHS[@]}"
 
-# 4. 预先准备所有应用
+# 3.5 查询已安装的本地应用版本（用于保留已安装版本）
+
+echo
+echo "🔍 正在查询已安装的本地应用版本..."
+
+INSTALLED_VERSIONS=""
+
+if [[ ! -f "$AGENT_DB" ]]; then
+    echo "⚠️ 未找到 ${AGENT_DB}，将不保留已安装版本，按原逻辑删除所有匹配版本"
+else
+    INSTALLED_VERSIONS="$(
+        sqlite3 -noheader -separator '/' "$AGENT_DB" "
+            SELECT
+                SUBSTR(a.key, 6) || '/' || ad.version
+            FROM apps a
+            INNER JOIN app_installs ai ON ai.app_id = a.id
+            INNER JOIN app_details ad ON ad.id = ai.app_detail_id
+            WHERE a.resource = 'local'
+              AND ad.version IS NOT NULL
+              AND TRIM(ad.version) != ''
+        " 2>/dev/null || true
+    )"
+fi
+
+if [[ -n "$INSTALLED_VERSIONS" ]]; then
+    echo "✅ 已安装版本："
+    while IFS= read -r v; do
+        [[ -n "$v" ]] && echo "   - ${v}"
+    done <<< "$INSTALLED_VERSIONS"
+else
+    echo "ℹ️ 未查询到已安装的本地应用版本"
+fi
+
+# 4. 预先准备所有应用（按应用/版本粒度）
 
 echo
 echo "📦 正在准备应用文件..."
+
+STAGE_COUNT=0
 
 for app_path in "${APP_PATHS[@]}"; do
 
     app_name="${app_path##*/}"
 
-    echo "📦 正在准备：${app_name}"
+    for version_path in "$app_path"/*; do
 
-    cp -a -- "$app_path" "$STAGE_DIR/"
+        [[ -d "$version_path" ]] || continue
+
+        version_name="${version_path##*/}"
+
+        echo "📦 正在准备：${app_name}/${version_name}"
+
+        mkdir -p "${STAGE_DIR}/${app_name}"
+
+        cp -a -- "$version_path" "${STAGE_DIR}/${app_name}/"
+
+        ((STAGE_COUNT += 1))
+
+    done
 
 done
 
-echo "✅ 所有应用准备完成，共 ${APP_COUNT} 个"
+echo "✅ 所有应用准备完成，共 ${STAGE_COUNT} 个版本"
 
-# 5. 删除本地指定前缀的旧应用
+# 5. 删除本地指定前缀的未安装版本（保留已安装版本）
 
 echo
-echo "🗑️ 正在清理本地旧应用..."
-echo "   删除范围：${LOCAL_APPS_DIR} 下目录名以 ${PREFIX} 开头的普通目录"
-echo "   注意：同前缀的手动应用也会被删除，符号链接不受影响"
+echo "🗑️ 正在清理本地未安装版本..."
+echo "   删除范围：${LOCAL_APPS_DIR} 下目录名以 ${PREFIX} 开头的应用中的未安装版本目录"
+echo "   已安装版本会保留，符号链接不受影响"
 
 DELETE_COUNT=0
+KEEP_COUNT=0
 
-for local_path in "$LOCAL_APPS_DIR"/*; do
+for local_app_path in "$LOCAL_APPS_DIR"/*; do
 
-    [[ -d "$local_path" && ! -L "$local_path" ]] || continue
+    [[ -d "$local_app_path" && ! -L "$local_app_path" ]] || continue
 
-    app_name="${local_path##*/}"
+    app_name="${local_app_path##*/}"
 
-    if [[ "$app_name" == "$PREFIX"* ]]; then
+    [[ "$app_name" == "$PREFIX"* ]] || continue
 
-        echo "🗑️ 删除旧应用：${app_name}"
+    # 遍历该应用下的版本子目录
+    for version_path in "$local_app_path"/*; do
 
-        rm -rf -- "$local_path"
+        [[ -d "$version_path" && ! -L "$version_path" ]] || continue
 
+        version_name="${version_path##*/}"
+        key="${app_name}/${version_name}"
+
+        if [[ -n "$INSTALLED_VERSIONS" ]] && \
+           grep -Fxq -- "$key" <<< "$INSTALLED_VERSIONS"; then
+            echo "📌 保留已安装版本：${key}"
+            ((KEEP_COUNT += 1))
+            continue
+        fi
+
+        echo "🗑️ 删除旧版本：${key}"
+        rm -rf -- "$version_path"
         ((DELETE_COUNT += 1))
 
+    done
+
+    # 若应用目录下已无任何子目录，删除空应用目录
+    if [[ -d "$local_app_path" ]] && \
+       ! find "$local_app_path" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+        rmdir -- "$local_app_path" 2>/dev/null || true
     fi
 
 done
 
-echo "✅ 本地旧应用清理完成，共删除 ${DELETE_COUNT} 个"
+echo "✅ 本地旧应用清理完成，删除 ${DELETE_COUNT} 个版本，保留 ${KEEP_COUNT} 个已安装版本"
 
-# 6. 同步仓库应用
+# 6. 同步仓库应用（按应用/版本粒度，已安装版本跳过不覆盖）
 
 echo
 echo "🔁 正在同步应用..."
 
 SYNC_COUNT=0
+SKIP_COUNT=0
 
-for app_path in "$STAGE_DIR"/*; do
+for staged_app_path in "$STAGE_DIR"/*; do
 
-    [[ -d "$app_path" || -L "$app_path" ]] || continue
+    [[ -d "$staged_app_path" ]] || continue
 
-    app_name="${app_path##*/}"
+    app_name="${staged_app_path##*/}"
     local_app_path="${LOCAL_APPS_DIR}/${app_name}"
 
-    echo "🔁 正在同步应用：${app_name}"
+    for staged_version_path in "$staged_app_path"/*; do
 
-    # 清理同名旧目录，避免 cp 合并残留文件
+        [[ -d "$staged_version_path" ]] || continue
 
-    if [[ -e "$local_app_path" || -L "$local_app_path" ]]; then
-        rm -rf -- "$local_app_path"
-    fi
+        version_name="${staged_version_path##*/}"
+        key="${app_name}/${version_name}"
+        local_version_path="${local_app_path}/${version_name}"
 
-    mv -- "$app_path" "$local_app_path"
+        # 已安装版本跳过，不覆盖
+        if [[ -n "$INSTALLED_VERSIONS" ]] && \
+           grep -Fxq -- "$key" <<< "$INSTALLED_VERSIONS"; then
+            echo "📌 跳过已安装版本：${key}"
+            ((SKIP_COUNT += 1))
+            continue
+        fi
 
-    ((SYNC_COUNT += 1))
+        echo "🔁 正在同步：${key}"
+
+        mkdir -p "$local_app_path"
+
+        if [[ -e "$local_version_path" || -L "$local_version_path" ]]; then
+            rm -rf -- "$local_version_path"
+        fi
+
+        mv -- "$staged_version_path" "$local_version_path"
+
+        ((SYNC_COUNT += 1))
+
+    done
+
+    # 清理暂存区空应用目录
+    rmdir -- "$staged_app_path" 2>/dev/null || true
 
 done
 
-echo "✅ 应用同步完成，共更新 ${SYNC_COUNT} 个应用"
+echo "✅ 应用同步完成，更新 ${SYNC_COUNT} 个版本，跳过 ${SKIP_COUNT} 个已安装版本"
 
 # 7. 清理临时目录
 
@@ -454,8 +549,10 @@ fi
 echo "=========================================="
 echo "             同步执行完成"
 echo "=========================================="
-echo "✅ 应用同步数量：${SYNC_COUNT}"
-echo "🗑️ 清理旧应用数量：${DELETE_COUNT}"
+echo "✅ 应用同步版本数：${SYNC_COUNT}"
+echo "📌 跳过已安装版本数：${SKIP_COUNT}"
+echo "🗑️ 清理未安装版本数：${DELETE_COUNT}"
+echo "📌 保留已安装版本数：${KEEP_COUNT}"
 echo "✅ 使用仓库分支：${GIT_BRANCH}"
 echo "✅ 应用前缀：${APP_PREFIX}"
 echo "✅ 1Panel 应用列表刷新成功"
