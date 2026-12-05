@@ -1,17 +1,18 @@
+```bash
 #!/bin/bash
 # ============================================================
-# 1Panel 应用商店同步执行脚本
+# 1Panel 本地应用商店同步执行脚本
 # ------------------------------------------------------------
-# 执行流程：
-#   1. 检查环境变量
+# 功能：
+#   1. 检查运行环境
 #   2. 克隆应用商店仓库
 #   3. 检查应用目录
 #   4. 清理旧应用
 #   5. 同步新应用
-#   6. 调用 1Panel API 刷新应用列表
+#   6. 刷新 1Panel 本地应用列表
 #
-# 注意：
-#   本脚本由 sync.sh 调用，不负责定义配置变量。
+# 配置变量由入口脚本 sync.sh 提供。
+# 不依赖其他脚本。
 # ============================================================
 
 set -Eeuo pipefail
@@ -19,10 +20,29 @@ IFS=$'\n\t'
 
 # ==================== 环境检查 ====================
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REQUIRED_VARS=(
+    PANEL_ROOT
+    GIT_REPO
+    MATCH_PATTERN
+    ONEPANEL_URL
+    ONEPANEL_APIKEY
+)
 
-# shellcheck source=check-env.sh
-. "$SCRIPT_DIR/check-env.sh" refresh
+for var in "${REQUIRED_VARS[@]}"; do
+    if [[ -z "${!var:-}" ]]; then
+        echo "❌ 缺少必要环境变量：${var}"
+        exit 3
+    fi
+done
+
+for cmd in git curl awk grep find; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "❌ 未安装必要命令：${cmd}"
+        exit 4
+    fi
+done
+
+echo "✅ 环境检查通过"
 
 # ==================== 路径配置 ====================
 
@@ -50,8 +70,11 @@ fi
 md5_hex() {
     if command -v md5sum >/dev/null 2>&1; then
         md5sum | awk '{print $1}'
-    else
+    elif command -v md5 >/dev/null 2>&1; then
         md5 -q
+    else
+        echo "❌ 未找到 md5sum 或 md5 命令" >&2
+        return 1
     fi
 }
 
@@ -61,18 +84,23 @@ echo "=========================================="
 echo "       1Panel 本地应用商店同步"
 echo "=========================================="
 
+# 1. 创建本地应用目录
+
 mkdir -p "$LOCAL_APPS_DIR"
 
-# 1. 克隆仓库
+# 2. 克隆仓库
 
 echo
 echo "📥 正在克隆应用商店仓库..."
 
 rm -rf -- "$TMP_DIR"
 
-git clone "$GIT_REPO" "$TMP_DIR"
+if ! git clone "$GIT_REPO" "$TMP_DIR"; then
+    echo "❌ 应用商店仓库克隆失败"
+    exit 1
+fi
 
-# 2. 检查应用目录
+# 3. 检查应用目录
 
 if [[ ! -d "$TMP_DIR/apps" ]]; then
     echo "❌ 仓库中不存在 apps 应用目录"
@@ -95,7 +123,7 @@ fi
 
 echo "✅ 仓库检查通过，共发现 ${APP_COUNT} 个应用"
 
-# 3. 清理旧应用
+# 4. 清理旧应用
 
 echo
 echo "🗑️ 正在清理旧应用..."
@@ -109,7 +137,7 @@ find "$LOCAL_APPS_DIR" \
 
 echo "✅ 旧应用清理完成"
 
-# 4. 同步应用
+# 5. 同步应用
 
 echo
 echo "🔁 正在同步应用..."
@@ -127,7 +155,7 @@ done
 
 echo "✅ 应用同步完成，共更新 ${APP_COUNT} 个应用"
 
-# 5. 清理临时目录
+# 6. 清理临时目录
 
 cleanup
 
@@ -162,7 +190,7 @@ if [[ -n "${ONEPANEL_NODE:-}" ]]; then
     NODE_HEADER=(-H "CurrentNode: ${ONEPANEL_NODE}")
 fi
 
-# 调用 API
+# 调用 1Panel API
 
 RESPONSE="$(
     curl -ksS \
@@ -198,3 +226,4 @@ echo "✅ 应用同步数量：${APP_COUNT}"
 echo "✅ 1Panel 应用列表刷新成功"
 echo "📋 任务 ID：${TASK_ID}"
 echo "=========================================="
+```
