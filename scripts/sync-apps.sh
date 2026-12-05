@@ -166,10 +166,20 @@ echo "✅ 仓库检查通过，共发现 ${APP_COUNT} 个应用"
 
 # 3. 修改仓库应用目录及标识前缀
 
-if [[ "$APP_PREFIX" != "gracelsy-*" ]]; then
+NEED_PREFIX_REWRITE=0
+
+for app_path in "${APP_PATHS[@]}"; do
+    app_name="${app_path##*/}"
+    if [[ "$app_name" != "$PREFIX"* ]]; then
+        NEED_PREFIX_REWRITE=1
+        break
+    fi
+done
+
+if (( NEED_PREFIX_REWRITE == 1 )); then
 
     echo
-    echo "🔧 正在修改仓库应用目录及标识前缀..."
+    echo "🔧 检测到未带前缀的应用，正在修改仓库应用目录及标识前缀..."
 
     # 检查目标目录，避免重命名冲突
 
@@ -263,7 +273,7 @@ PY
 else
 
     echo
-    echo "ℹ️ 当前前缀为 gracelsy-*，跳过应用目录及标识修改"
+    echo "ℹ️ 所有应用均已带前缀 ${PREFIX}，跳过应用目录及标识修改"
 
 fi
 
