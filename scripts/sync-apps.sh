@@ -1,0 +1,200 @@
+#!/bin/bash
+# ============================================================
+# 1Panel 应用商店同步执行脚本
+# ------------------------------------------------------------
+# 执行流程：
+#   1. 检查环境变量
+#   2. 克隆应用商店仓库
+#   3. 检查应用目录
+#   4. 清理旧应用
+#   5. 同步新应用
+#   6. 调用 1Panel API 刷新应用列表
+#
+# 注意：
+#   本脚本由 sync.sh 调用，不负责定义配置变量。
+# ============================================================
+
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+# ==================== 环境检查 ====================
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# shellcheck source=check-env.sh
+. "$SCRIPT_DIR/check-env.sh" refresh
+
+# ==================== 路径配置 ====================
+
+LOCAL_APPS_DIR="${PANEL_ROOT}/resource/apps/local"
+TMP_DIR="${LOCAL_APPS_DIR}/appstore-main"
+
+# ==================== 清理机制 ====================
+
+cleanup() {
+    rm -rf -- "$TMP_DIR"
+}
+
+trap cleanup EXIT
+
+# ==================== 地址规范化 ====================
+
+ONEPANEL_URL="${ONEPANEL_URL%/}"
+
+if [[ "$ONEPANEL_URL" != http://* && "$ONEPANEL_URL" != https://* ]]; then
+    ONEPANEL_URL="http://${ONEPANEL_URL}"
+fi
+
+# ==================== MD5 兼容处理 ====================
+
+md5_hex() {
+    if command -v md5sum >/dev/null 2>&1; then
+        md5sum | awk '{print $1}'
+    else
+        md5 -q
+    fi
+}
+
+# ==================== 开始同步 ====================
+
+echo "=========================================="
+echo "       1Panel 本地应用商店同步"
+echo "=========================================="
+
+mkdir -p "$LOCAL_APPS_DIR"
+
+# 1. 克隆仓库
+
+echo
+echo "📥 正在克隆应用商店仓库..."
+
+rm -rf -- "$TMP_DIR"
+
+git clone "$GIT_REPO" "$TMP_DIR"
+
+# 2. 检查应用目录
+
+if [[ ! -d "$TMP_DIR/apps" ]]; then
+    echo "❌ 仓库中不存在 apps 应用目录"
+    exit 1
+fi
+
+APP_PATHS=()
+
+for app_path in "$TMP_DIR/apps/"*; do
+    [[ -d "$app_path" ]] || continue
+    APP_PATHS+=("$app_path")
+done
+
+APP_COUNT="${#APP_PATHS[@]}"
+
+if (( APP_COUNT == 0 )); then
+    echo "❌ 未发现可同步的应用，取消执行"
+    exit 1
+fi
+
+echo "✅ 仓库检查通过，共发现 ${APP_COUNT} 个应用"
+
+# 3. 清理旧应用
+
+echo
+echo "🗑️ 正在清理旧应用..."
+
+find "$LOCAL_APPS_DIR" \
+    -mindepth 1 \
+    -maxdepth 1 \
+    -type d \
+    -name "$MATCH_PATTERN" \
+    -exec rm -rf -- {} +
+
+echo "✅ 旧应用清理完成"
+
+# 4. 同步应用
+
+echo
+echo "🔁 正在同步应用..."
+
+for app_path in "${APP_PATHS[@]}"; do
+
+    app_name="${app_path##*/}"
+    local_app_path="${LOCAL_APPS_DIR}/${app_name}"
+
+    echo "🔁 正在更新应用：${app_name}"
+
+    cp -a -- "$app_path" "$local_app_path"
+
+done
+
+echo "✅ 应用同步完成，共更新 ${APP_COUNT} 个应用"
+
+# 5. 清理临时目录
+
+cleanup
+
+echo "🧹 临时目录清理完成"
+
+# ==================== 刷新 1Panel 应用列表 ====================
+
+echo
+echo "🔄 正在刷新 1Panel 本地应用列表..."
+
+# 生成任务 ID
+
+TASK_ID="$(
+    cat /proc/sys/kernel/random/uuid 2>/dev/null ||
+    uuidgen 2>/dev/null ||
+    printf 'task-%s-%s' "$(date +%s)" "$RANDOM"
+)"
+
+TIMESTAMP="$(date +%s)"
+
+# 生成 API Token
+
+TOKEN="$(
+    printf '%s' "1panel${ONEPANEL_APIKEY}${TIMESTAMP}" | md5_hex
+)"
+
+# 节点请求头
+
+NODE_HEADER=()
+
+if [[ -n "${ONEPANEL_NODE:-}" ]]; then
+    NODE_HEADER=(-H "CurrentNode: ${ONEPANEL_NODE}")
+fi
+
+# 调用 API
+
+RESPONSE="$(
+    curl -ksS \
+        --connect-timeout 10 \
+        --max-time 60 \
+        -X POST \
+        "${ONEPANEL_URL}/api/v2/apps/sync/local" \
+        -H "Content-Type: application/json" \
+        -H "1Panel-Timestamp: ${TIMESTAMP}" \
+        -H "1Panel-Token: ${TOKEN}" \
+        "${NODE_HEADER[@]}" \
+        -d "{\"taskID\":\"${TASK_ID}\"}"
+)" || {
+    echo "❌ 1Panel API 请求失败，请检查面板地址及网络连接"
+    exit 1
+}
+
+# 检查 API 返回结果
+
+if ! grep -Eq '"code"[[:space:]]*:[[:space:]]*200([,}])' <<< "$RESPONSE"; then
+    echo "❌ 1Panel 应用列表刷新失败"
+    echo "返回信息：$RESPONSE"
+    exit 1
+fi
+
+# ==================== 执行完成 ====================
+
+echo
+echo "=========================================="
+echo "             同步执行完成"
+echo "=========================================="
+echo "✅ 应用同步数量：${APP_COUNT}"
+echo "✅ 1Panel 应用列表刷新成功"
+echo "📋 任务 ID：${TASK_ID}"
+echo "=========================================="
