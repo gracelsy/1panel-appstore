@@ -420,18 +420,23 @@ fi
 
 # 调用 1Panel API
 
-RESPONSE="$(
-    curl -ksS \
-        --connect-timeout 10 \
-        --max-time 60 \
-        -X POST \
-        "${ONEPANEL_URL}/api/v2/apps/sync/local" \
-        -H "Content-Type: application/json" \
-        -H "1Panel-Timestamp: ${TIMESTAMP}" \
-        -H "1Panel-Token: ${TOKEN}" \
-        "${NODE_HEADER[@]}" \
-        -d "{\"taskID\":\"${TASK_ID}\"}"
-)" || {
+CURL_ARGS=(
+    -ksS
+    --connect-timeout 10
+    --max-time 60
+    -X POST
+    "${ONEPANEL_URL}/api/v2/apps/sync/local"
+    -H "Content-Type: application/json"
+    -H "1Panel-Timestamp: ${TIMESTAMP}"
+    -H "1Panel-Token: ${TOKEN}"
+    -d "{\"taskID\":\"${TASK_ID}\"}"
+)
+
+if [[ ${#NODE_HEADER[@]} -gt 0 ]]; then
+    CURL_ARGS+=("${NODE_HEADER[@]}")
+fi
+
+RESPONSE="$(curl "${CURL_ARGS[@]}")" || {
     echo "❌ 1Panel API 请求失败，请检查面板地址及网络连接"
     exit 1
 }
