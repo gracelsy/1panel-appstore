@@ -32,8 +32,8 @@
 #   - 应用目录下若所有版本都被删除，空应用目录也会被删除；
 #   - 符号链接不会被删除；
 #   - 名称不以 PREFIX 开头的本地应用不会被触碰；
-#   - 若 agent.db 不存在或查询失败，退化为“不保留任何版本”，
-#     即删除所有 PREFIX 开头的版本目录（原逻辑）。
+#   - 若 agent.db 不存在或查询失败，脚本会中止执行，避免误删；
+#   - 若查询成功但结果为空（尚未安装任何本地应用），继续执行。
 #
 # 配置变量由入口脚本 sync.sh 提供。
 # 不依赖其他脚本。
@@ -317,32 +317,34 @@ APP_COUNT="${#APP_PATHS[@]}"
 echo
 echo "🔍 正在查询已安装的本地应用版本..."
 
-INSTALLED_VERSIONS=""
-
 if [[ ! -f "$AGENT_DB" ]]; then
-    echo "⚠️ 未找到 ${AGENT_DB}，将不保留已安装版本，按原逻辑删除所有匹配版本"
-else
-    INSTALLED_VERSIONS="$(
-        sqlite3 -noheader -separator '/' "$AGENT_DB" "
-            SELECT
-                SUBSTR(a.key, 6) || '/' || ad.version
-            FROM apps a
-            INNER JOIN app_installs ai ON ai.app_id = a.id
-            INNER JOIN app_details ad ON ad.id = ai.app_detail_id
-            WHERE a.resource = 'local'
-              AND ad.version IS NOT NULL
-              AND TRIM(ad.version) != ''
-        " 2>/dev/null || true
-    )"
+    echo "❌ 未找到 ${AGENT_DB}，无法确定已安装版本，中止执行以避免误删"
+    exit 1
 fi
 
-if [[ -n "$INSTALLED_VERSIONS" ]]; then
+INSTALLED_VERSIONS="$(
+    sqlite3 -noheader -separator '/' "$AGENT_DB" "
+        SELECT
+            SUBSTR(a.key, 6) || '/' || ad.version
+        FROM apps a
+        INNER JOIN app_installs ai ON ai.app_id = a.id
+        INNER JOIN app_details ad ON ad.id = ai.app_detail_id
+        WHERE a.resource = 'local'
+          AND ad.version IS NOT NULL
+          AND TRIM(ad.version) != ''
+    "
+)" || {
+    echo "❌ 查询 ${AGENT_DB} 失败，无法确定已安装版本，中止执行以避免误删"
+    exit 1
+}
+
+if [[ -z "$INSTALLED_VERSIONS" ]]; then
+    echo "ℹ️ 未查询到已安装的本地应用版本（可能尚未安装任何本地应用），继续执行"
+else
     echo "✅ 已安装版本："
     while IFS= read -r v; do
         [[ -n "$v" ]] && echo "   - ${v}"
     done <<< "$INSTALLED_VERSIONS"
-else
-    echo "ℹ️ 未查询到已安装的本地应用版本"
 fi
 
 # 4. 预先准备所有应用（按应用/版本粒度）
@@ -417,7 +419,7 @@ for local_app_path in "$LOCAL_APPS_DIR"/*; do
 
     # 若应用目录下已无任何子目录，删除空应用目录
     if [[ -d "$local_app_path" ]] && \
-       ! find "$local_app_path" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+       [[ -z "$(find "$local_app_path" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
         rmdir -- "$local_app_path" 2>/dev/null || true
     fi
 
