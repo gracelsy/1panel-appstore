@@ -9,7 +9,7 @@
 #   3. 检查应用目录
 #   4. 根据前缀修改仓库应用目录及 data.yml 标识
 #   5. 删除本地指定前缀的旧应用
-#   6. 同步仓库应用
+#   6. 完整同步仓库应用
 #   7. 同步 1Panel 本地应用列表
 #
 # 配置变量由入口脚本 sync.sh 提供。
@@ -37,31 +37,27 @@ for var in "${REQUIRED_VARS[@]}"; do
     fi
 done
 
-# 检查前缀格式
+# 检查$APP_PREFIX变量 前缀格式
 
-if [[ "$APP_PREFIX" != *"*" ]]; then
-    echo "❌ APP_PREFIX 必须以 * 结尾，例如 okxlin-*"
+if [[ ! "$APP_PREFIX" =~ ^[a-zA-Z0-9_-]+\*$ ]]; then
+    echo "❌ APP_PREFIX 格式不正确，例如 gracelsy-*"
     exit 3
 fi
 
 PREFIX="${APP_PREFIX%\*}"
 
-if [[ -z "$PREFIX" || "$PREFIX" == *"*"* ]]; then
-    echo "❌ APP_PREFIX 格式不正确"
-    exit 3
-fi
-
 # 检查必要命令
 
-for cmd in git curl awk grep find python3; do
+for cmd in git curl awk grep python3 sqlite3; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "❌ 未安装必要命令：${cmd}"
         exit 4
     fi
 done
 
-if ! command -v md5sum >/dev/null 2>&1 && ! command -v md5 >/dev/null 2>&1; then
-    echo "❌ 未找到 md5sum 或 md5 命令"
+if ! command -v md5sum >/dev/null 2>&1 && \
+   ! command -v md5 >/dev/null 2>&1; then
+    echo "❌ 未找到 md5sum 或 md5 命令，二者至少需要一个"
     exit 4
 fi
 
@@ -70,24 +66,36 @@ echo "✅ 环境检查通过"
 # ==================== 路径配置 ====================
 
 LOCAL_APPS_DIR="${PANEL_ROOT}/resource/apps/local"
-TMP_DIR="${LOCAL_APPS_DIR}/appstore-${GIT_BRANCH}"
-TMP_NAME="${TMP_DIR##*/}"
 
-# ==================== 清理机制 ====================
+mkdir -p "$LOCAL_APPS_DIR"
+
+# ==================== 临时目录 ====================
+
+TMP_DIR=""
 
 cleanup() {
-    if [[ -n "${TMP_DIR:-}" && "$TMP_DIR" == "$LOCAL_APPS_DIR"/appstore-* ]]; then
+    if [[ -n "${TMP_DIR:-}" && \
+          "$TMP_DIR" == "$LOCAL_APPS_DIR"/.appstore-sync.* ]]; then
         rm -rf -- "$TMP_DIR"
     fi
 }
 
 trap cleanup EXIT
 
+TMP_DIR="$(mktemp -d "${LOCAL_APPS_DIR}/.appstore-sync.XXXXXX")"
+
+SOURCE_DIR="${TMP_DIR}/repo"
+SOURCE_APPS_DIR="${SOURCE_DIR}/apps"
+STAGE_DIR="${TMP_DIR}/staged"
+
+mkdir -p "$STAGE_DIR"
+
 # ==================== 地址规范化 ====================
 
 ONEPANEL_URL="${ONEPANEL_URL%/}"
 
-if [[ "$ONEPANEL_URL" != http://* && "$ONEPANEL_URL" != https://* ]]; then
+if [[ "$ONEPANEL_URL" != http://* && \
+      "$ONEPANEL_URL" != https://* ]]; then
     ONEPANEL_URL="http://${ONEPANEL_URL}"
 fi
 
@@ -99,7 +107,6 @@ md5_hex() {
     elif command -v md5 >/dev/null 2>&1; then
         md5 -q
     else
-        echo "❌ 未找到 md5sum 或 md5 命令" >&2
         return 1
     fi
 }
@@ -114,22 +121,16 @@ echo "📦 仓库地址：${GIT_REPO}"
 echo "🌿 仓库分支：${GIT_BRANCH}"
 echo "🏷️ 应用前缀：${APP_PREFIX}"
 
-# 1. 创建本地应用目录
-
-mkdir -p "$LOCAL_APPS_DIR"
-
-# 2. 克隆仓库
+# 1. 克隆仓库
 
 echo
 echo "📥 正在克隆应用商店仓库..."
-
-rm -rf -- "$TMP_DIR"
 
 if ! git clone \
     --branch "$GIT_BRANCH" \
     --single-branch \
     "$GIT_REPO" \
-    "$TMP_DIR"; then
+    "$SOURCE_DIR"; then
 
     echo "❌ 应用商店仓库克隆失败"
     exit 1
@@ -137,12 +138,10 @@ fi
 
 echo "✅ 仓库克隆成功"
 
-# 3. 检查应用目录
+# 2. 检查应用目录
 
 echo
 echo "🔍 正在检查仓库应用目录..."
-
-SOURCE_APPS_DIR="${TMP_DIR}/apps"
 
 if [[ ! -d "$SOURCE_APPS_DIR" ]]; then
     echo "❌ 仓库中不存在 apps 应用目录"
@@ -165,7 +164,7 @@ fi
 
 echo "✅ 仓库检查通过，共发现 ${APP_COUNT} 个应用"
 
-# 4. 修改仓库应用目录及标识前缀
+# 3. 修改仓库应用目录及标识前缀
 
 if [[ "$APP_PREFIX" != "gracelsy-*" ]]; then
 
@@ -189,19 +188,15 @@ if [[ "$APP_PREFIX" != "gracelsy-*" ]]; then
 
     done
 
-    # 批量修改应用目录及 data.yml
+    # 修改应用目录及 data.yml
 
     for app_path in "${APP_PATHS[@]}"; do
 
         app_name="${app_path##*/}"
 
-        # 已有前缀则跳过
-
         [[ "$app_name" == "$PREFIX"* ]] && continue
 
         data_file="${app_path}/data.yml"
-
-        # 修改 additionalProperties 区块中的 key
 
         if [[ -f "$data_file" ]]; then
 
@@ -261,8 +256,6 @@ PY
 
         fi
 
-        # 修改应用目录名称
-
         mv -- "$app_path" "${SOURCE_APPS_DIR}/${PREFIX}${app_name}"
 
     done
@@ -285,42 +278,84 @@ done
 
 APP_COUNT="${#APP_PATHS[@]}"
 
+# 4. 预先准备所有应用
+
+echo
+echo "📦 正在准备应用文件..."
+
+for app_path in "${APP_PATHS[@]}"; do
+
+    app_name="${app_path##*/}"
+
+    echo "📦 正在准备：${app_name}"
+
+    cp -a -- "$app_path" "$STAGE_DIR/"
+
+done
+
+echo "✅ 所有应用准备完成，共 ${APP_COUNT} 个"
+
 # 5. 删除本地指定前缀的旧应用
 
 echo
 echo "🗑️ 正在清理本地旧应用..."
 
-find "$LOCAL_APPS_DIR" \
-    -mindepth 1 \
-    -maxdepth 1 \
-    -type d \
-    -name "$APP_PREFIX" \
-    ! -name "$TMP_NAME" \
-    -exec rm -rf -- {} +
+DELETE_COUNT=0
 
-echo "✅ 本地旧应用清理完成"
+for local_path in "$LOCAL_APPS_DIR"/*; do
+
+    [[ -d "$local_path" && ! -L "$local_path" ]] || continue
+
+    app_name="${local_path##*/}"
+
+    if [[ "$app_name" == "$PREFIX"* ]]; then
+
+        echo "🗑️ 删除旧应用：${app_name}"
+
+        rm -rf -- "$local_path"
+
+        ((DELETE_COUNT += 1))
+
+    fi
+
+done
+
+echo "✅ 本地旧应用清理完成，共删除 ${DELETE_COUNT} 个"
 
 # 6. 同步仓库应用
 
 echo
 echo "🔁 正在同步应用..."
 
-for app_path in "${APP_PATHS[@]}"; do
+SYNC_COUNT=0
+
+for app_path in "$STAGE_DIR"/*; do
+
+    [[ -d "$app_path" || -L "$app_path" ]] || continue
 
     app_name="${app_path##*/}"
     local_app_path="${LOCAL_APPS_DIR}/${app_name}"
 
     echo "🔁 正在同步应用：${app_name}"
 
-    cp -a -- "$app_path" "$local_app_path"
+    # 清理同名旧目录，避免 cp 合并残留文件
+
+    if [[ -e "$local_app_path" || -L "$local_app_path" ]]; then
+        rm -rf -- "$local_app_path"
+    fi
+
+    mv -- "$app_path" "$local_app_path"
+
+    ((SYNC_COUNT += 1))
 
 done
 
-echo "✅ 应用同步完成，共更新 ${APP_COUNT} 个应用"
+echo "✅ 应用同步完成，共更新 ${SYNC_COUNT} 个应用"
 
 # 7. 清理临时目录
 
 cleanup
+TMP_DIR=""
 
 echo "🧹 临时目录清理完成"
 
@@ -384,7 +419,8 @@ fi
 echo "=========================================="
 echo "             同步执行完成"
 echo "=========================================="
-echo "✅ 应用同步数量：${APP_COUNT}"
+echo "✅ 应用同步数量：${SYNC_COUNT}"
+echo "🗑️ 清理旧应用数量：${DELETE_COUNT}"
 echo "✅ 使用仓库分支：${GIT_BRANCH}"
 echo "✅ 应用前缀：${APP_PREFIX}"
 echo "✅ 1Panel 应用列表刷新成功"
