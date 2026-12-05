@@ -1,14 +1,15 @@
+
 #!/bin/bash
 # ============================================================
 # 1Panel 本地应用商店同步执行脚本
 # ------------------------------------------------------------
 # 功能：
 #   1. 检查运行环境
-#   2. 克隆应用商店仓库
+#   2. 克隆指定分支的应用商店仓库
 #   3. 检查应用目录
 #   4. 清理旧应用
 #   5. 同步新应用
-#   6. 刷新 1Panel 本地应用列表
+#   6. 同步 1Panel 本地应用列表
 #
 # 配置变量由入口脚本 sync.sh 提供。
 # 不依赖其他脚本。
@@ -22,6 +23,7 @@ IFS=$'\n\t'
 REQUIRED_VARS=(
     PANEL_ROOT
     GIT_REPO
+    GIT_BRANCH
     MATCH_PATTERN
     ONEPANEL_URL
     ONEPANEL_APIKEY
@@ -91,10 +93,12 @@ mkdir -p "$LOCAL_APPS_DIR"
 
 echo
 echo "📥 正在克隆应用商店仓库..."
+echo "📦 仓库地址：${GIT_REPO}"
+echo "🌿 仓库分支：${GIT_BRANCH}"
 
 rm -rf -- "$TMP_DIR"
 
-if ! git clone "$GIT_REPO" "$TMP_DIR"; then
+if ! git clone --branch "$GIT_BRANCH" --single-branch "$GIT_REPO" "$TMP_DIR"; then
     echo "❌ 应用商店仓库克隆失败"
     exit 1
 fi
@@ -146,7 +150,7 @@ for app_path in "${APP_PATHS[@]}"; do
     app_name="${app_path##*/}"
     local_app_path="${LOCAL_APPS_DIR}/${app_name}"
 
-    echo "🔁 正在更新应用：${app_name}"
+    echo "🔁 正在同步应用：${app_name}"
 
     cp -a -- "$app_path" "$local_app_path"
 
@@ -221,6 +225,7 @@ echo "=========================================="
 echo "             同步执行完成"
 echo "=========================================="
 echo "✅ 应用同步数量：${APP_COUNT}"
+echo "✅ 使用仓库分支：${GIT_BRANCH}"
 echo "✅ 1Panel 应用列表刷新成功"
 echo "📋 任务 ID：${TASK_ID}"
 echo "=========================================="
