@@ -17,14 +17,16 @@
 #     <app_name>/
 #       data.yml          ← 应用级文件（应用元数据）
 #       logo.png          ← 应用级文件（logo / 简介图等）
+#       latest/           ← 版本目录（任意名字都视为版本）
+#       latest-1.1.1/     ← 版本目录
 #       1.1.0/            ← 版本目录
-#         222.xxx
-#         1111.yyy
-#       1.1.1/            ← 版本目录
-#         ...
+#       1.1.1-xxx/        ← 版本目录
 #
 #   - 应用级文件（非目录）会被同步到本地，且总是覆盖（跟随仓库）。
-#   - 版本目录按「已安装集合」判断：已安装的保留不覆盖，未安装的同步/清理。
+#   - 应用目录下所有子目录都视为「版本目录」，不校验名字格式。
+#   - 版本目录按「已安装集合」判断：
+#       已安装 → 保留（本地不删）且同步时跳过（不覆盖）
+#       未安装 → 本地清理删除；仓库有则同步
 #
 # 删除规则说明（重要）：
 #   第 6 步会删除本地应用目录
@@ -148,15 +150,6 @@ md5_hex() {
     else
         return 1
     fi
-}
-
-# ==================== 版本目录名校验 ====================
-# 允许：1.1.0 / 1.1 / v1.1.0 / 1.1.0-beta / 1.1.0-rc.1
-# 目的：防止应用级其它子目录被误当版本目录删除/同步。
-# 如仓库版本号命名特殊，可将该函数改为 return 0 关闭校验。
-
-is_version_dir_name() {
-    [[ "$1" =~ ^v?[0-9]+(\.[0-9]+)*([.-][a-zA-Z0-9]+)*$ ]]
 }
 
 # ==================== 开始同步 ====================
@@ -408,22 +401,17 @@ for app_path in "${APP_PATHS[@]}"; do
 
     mkdir -p "${STAGE_DIR}/${app_name}"
 
-    # 4.1 复制应用级文件（data.yml / logo / 简介等，非目录），总是复制
+    # 4.1 复制应用级文件（data.yml / logo 等，非目录），总是复制
     while IFS= read -r -d '' f; do
         cp -a -- "$f" "${STAGE_DIR}/${app_name}/"
     done < <(find "$app_path" -mindepth 1 -maxdepth 1 -type f -print0)
 
-    # 4.2 复制版本目录
+    # 4.2 复制所有版本子目录（不做名字校验，全部视为版本）
     for version_path in "$app_path"/*; do
 
         [[ -d "$version_path" ]] || continue
 
         version_name="${version_path##*/}"
-
-        if ! is_version_dir_name "$version_name"; then
-            echo "⚠️ 跳过非版本目录：${app_name}/${version_name}"
-            continue
-        fi
 
         echo "📦 正在准备：${app_name}/${version_name}"
 
@@ -455,18 +443,12 @@ for local_app_path in "$LOCAL_APPS_DIR"/*; do
 
     [[ "$app_name" == "$PREFIX"* ]] || continue
 
-    # 遍历该应用下的版本子目录
+    # 本地应用目录下所有子目录都视为版本目录，参与对比
     for version_path in "$local_app_path"/*; do
 
         [[ -d "$version_path" && ! -L "$version_path" ]] || continue
 
         version_name="${version_path##*/}"
-
-        if ! is_version_dir_name "$version_name"; then
-            echo "⚠️ 跳过非版本目录：${app_name}/${version_name}"
-            continue
-        fi
-
         key="${app_name}/${version_name}"
 
         if [[ -n "${INSTALLED_MAP[$key]:-}" ]]; then
@@ -481,21 +463,17 @@ for local_app_path in "$LOCAL_APPS_DIR"/*; do
 
     done
 
-    # 若应用目录下已无任何版本子目录，且目录为空，则删除应用目录；
-    # 应用级文件（data.yml / logo 等）通常存在，因此应用目录一般会保留。
+    # 应用目录下已无任何条目（版本目录全删且无应用级文件）才删应用目录
     if [[ -d "$local_app_path" ]] && \
        [[ -z "$(find "$local_app_path" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
         rmdir -- "$local_app_path" 2>/dev/null || true
-    elif [[ -d "$local_app_path" ]] && \
-         [[ -z "$(find "$local_app_path" -mindepth 1 -maxdepth 1 -type d -print -quit)" ]]; then
-        echo "ℹ️ 应用 ${app_name} 已无版本目录，保留应用级文件（data.yml / logo 等）"
     fi
 
 done
 
 echo "✅ 本地旧应用清理完成，删除 ${DELETE_COUNT} 个版本，保留 ${KEEP_COUNT} 个已安装版本"
 
-# 6. 同步仓库应用（应用级文件总是覆盖；版本目录已安装则跳过不覆盖）
+# 6. 同步仓库应用（应用级文件总是覆盖；版本目录已安装则跳过）
 
 echo
 echo "🔁 正在同步应用..."
@@ -512,8 +490,7 @@ for staged_app_path in "$STAGE_DIR"/*; do
 
     mkdir -p "$local_app_path"
 
-    # 6.1 同步应用级文件（data.yml / logo / 简介等），总是覆盖
-    #     使用 mv：STAGE_DIR 与 LOCAL_APPS_DIR 同文件系统，移动是原子的。
+    # 6.1 应用级文件（data.yml / logo 等），总是覆盖
     while IFS= read -r -d '' f; do
 
         base="${f##*/}"
@@ -529,22 +506,15 @@ for staged_app_path in "$STAGE_DIR"/*; do
 
     done < <(find "$staged_app_path" -mindepth 1 -maxdepth 1 -type f -print0)
 
-    # 6.2 同步版本目录（已安装版本跳过，不覆盖）
+    # 6.2 版本目录：不在已安装集合就同步；在集合里则跳过不覆盖
     for staged_version_path in "$staged_app_path"/*; do
 
         [[ -d "$staged_version_path" ]] || continue
 
         version_name="${staged_version_path##*/}"
-
-        if ! is_version_dir_name "$version_name"; then
-            echo "⚠️ 跳过非版本目录：${app_name}/${version_name}"
-            continue
-        fi
-
         key="${app_name}/${version_name}"
         local_version_path="${local_app_path}/${version_name}"
 
-        # 已安装版本跳过，不覆盖
         if [[ -n "${INSTALLED_MAP[$key]:-}" ]]; then
             echo "📌 跳过已安装版本：${key}"
             SKIP_COUNT=$((SKIP_COUNT + 1))
@@ -563,7 +533,6 @@ for staged_app_path in "$STAGE_DIR"/*; do
 
     done
 
-    # 清理暂存区空应用目录
     rmdir -- "$staged_app_path" 2>/dev/null || true
 
 done
